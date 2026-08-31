@@ -1,0 +1,4 @@
+# never commit private keys or secrets
+.ssh/id_*
+.ssh/*.pub
+*.pem

@@ -1,0 +1,9 @@
+[user]
+    name = Arjun Sharma
+    email = whocaresaboutarjun@gmail.com
+
+[includeIf "gitdir:~/Projects/personal/"]
+    path = ~/.gitconfig-personal
+
+[includeIf "gitdir:~/Projects/work-108/"]
+    path = ~/.gitconfig-work-108
