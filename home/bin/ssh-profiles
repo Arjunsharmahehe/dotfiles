@@ -22,11 +22,12 @@ PROVIDERS=(github gitlab azure bitbucket)
 
 usage() {
     cat <<'EOF'
-usage: ssh-profiles [--list] [--raw <alias>] [-h]
+usage: ssh-profiles [--list] [--current] [--raw <alias>] [-h]
 
 Summarises your SSH aliases and the git identity each directory uses.
 
   --list         print one alias per line (copy/paste friendly)
+  --current      only show the profile that owns $PWD (or highlight it)
   --raw <alias>  print the raw ssh config block for <alias>
   -h, --help     show this help
 EOF
@@ -121,10 +122,11 @@ identity_of() {
 }
 
 main() {
-    local mode="table" raw_alias=""
+    local mode="table" raw_alias="" filter_current=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --list) mode="list" ;;
+            --current) filter_current="1" ;;
             --raw) mode="raw"; shift; raw_alias="${1:-}" ;;
             -h | --help) usage; return 0 ;;
             *) printf 'unknown option: %s\n' "$1" >&2; usage >&2; return 1 ;;
@@ -165,6 +167,41 @@ main() {
         rows+=("${host}|${email}|${name}|${dir}|${key}")
     done < <(read_ssh_hosts "$SSH_CONFIG")
 
+    # Determine the profile that owns $PWD, if any.
+    local cur_label="" active_host=""
+    if [[ "$PWD" == "$PROJECTS_ROOT"/* ]]; then
+        local rel="${PWD#$PROJECTS_ROOT/}"
+        cur_label="${rel%%/*}"
+        local _h
+        for r in "${rows[@]}"; do
+            IFS='|' read -r _h _ _ _ _ <<<"$r"
+            if [[ "$(strip_provider "$_h")" == "$cur_label" ]]; then
+                active_host="$_h"
+                break
+            fi
+        done
+    fi
+
+    if [[ -n "$filter_current" ]]; then
+        if [[ -z "$active_host" ]]; then
+            if [[ "$mode" == "list" ]]; then
+                return 0
+            fi
+            printf '  %-22s  %-32s  %-16s  %-20s  %s\n' 'ALIAS' 'EMAIL' 'NAME' 'PROJECT DIRECTORY' 'SSH KEY'
+            printf '  %-22s  %-32s  %-16s  %-20s  %s\n' \
+                '----------------------' '--------------------------------' '----------------' '--------------------' '-----------------------'
+            printf '  (no profile for this directory: %s)\n' "$PWD"
+            return 0
+        fi
+        local -a filtered=()
+        local _fh
+        for r in "${rows[@]}"; do
+            IFS='|' read -r _fh _ _ _ _ <<<"$r"
+            [[ "$_fh" == "$active_host" ]] && filtered+=("$r")
+        done
+        rows=("${filtered[@]}")
+    fi
+
     if [[ "$mode" == "list" ]]; then
         local h e n d k
         for r in "${rows[@]}"; do
@@ -174,13 +211,15 @@ main() {
         return 0
     fi
 
-    printf '%-22s  %-32s  %-16s  %-20s  %s\n' 'ALIAS' 'EMAIL' 'NAME' 'PROJECT DIRECTORY' 'SSH KEY'
-    printf '%-22s  %-32s  %-16s  %-20s  %s\n' \
+    printf '  %-22s  %-32s  %-16s  %-20s  %s\n' 'ALIAS' 'EMAIL' 'NAME' 'PROJECT DIRECTORY' 'SSH KEY'
+    printf '  %-22s  %-32s  %-16s  %-20s  %s\n' \
         '----------------------' '--------------------------------' '----------------' '--------------------' '-----------------------'
     local h e n d k
     for r in "${rows[@]}"; do
         IFS='|' read -r h e n d k <<<"$r"
-        printf '%-22s  %-32s  %-16s  %-20s  %s\n' "$h" "$e" "$n" "$d" "$k"
+        local marker="  "
+        [[ -n "$active_host" && "$h" == "$active_host" ]] && marker="> "
+        printf '%s%-22s  %-32s  %-16s  %-20s  %s\n' "$marker" "$h" "$e" "$n" "$d" "$k"
     done
 }
 

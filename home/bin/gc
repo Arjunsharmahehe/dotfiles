@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+#
+# gc - git clone helper that rewrites GitHub URLs to the right SSH alias.
+#
+# Always interactive (numbered prompt, no fzf): picks an alias from your
+# SSH config, defaults to the profile that owns $PWD, then asks for the repo
+# and rewrites github.com to the chosen alias.
+#
+# Usage:
+#   gc clone
+#   gc -h
+#
+# Flow for `gc clone`:
+#   1) lists Host aliases from ~/.ssh/config (excluding "*"), marking the one
+#      that owns $PWD as (default)
+#   2) prompts `choice [N]:`  (numbered, Enter picks default)
+#   3) prompts `repo (org/repo or URL):`  (accepts org/repo, https://...,
+#      git@github.com:... etc.)
+#   4) runs `git clone git@<alias>:org/repo.git` into $PWD
+
+set -euo pipefail
+
+SSH_CONFIG="${SSH_CONFIG:-$HOME/.ssh/config}"
+PROJECTS_ROOT="${PROJECTS_ROOT:-$HOME/Projects}"
+PROVIDERS=(github gitlab azure bitbucket)
+
+usage() {
+    cat <<'EOF'
+usage: gc clone [-h]
+       gc -h
+
+Interactive git clone that rewrites the host to the right SSH alias.
+
+  gc clone   pick an alias, enter a repo (org/repo or any GitHub URL),
+             and clone git@<alias>:org/repo.git into the current directory
+  -h         show this help
+EOF
+}
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s\n' "$s"
+}
+
+strip_provider() {
+    local host="$1" label="" p
+    for p in "${PROVIDERS[@]}"; do
+        label="${host##$p-}"
+        if [[ "$label" != "$host" ]]; then
+            [[ -z "$label" ]] && label="$host"
+            printf '%s\n' "$label"
+            return 0
+        fi
+    done
+    printf '%s\n' "$host"
+}
+
+# Print one Host alias per line from the ssh config (excluding "*").
+list_aliases() {
+    local file="$1" line host
+    local -a f
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        read -r -a f <<<"$line"
+        [[ ${#f[@]} -eq 0 ]] && continue
+        case "${f[0]}" in
+            '#' | '') continue ;;
+            Host)
+                for host in "${f[@]:1}"; do
+                    [[ "$host" == '*' ]] && continue
+                    printf '%s\n' "$host"
+                done
+                ;;
+        esac
+    done <"$file"
+}
+
+# normalize_repo <input> -> prints "org/repo" or returns 1 on failure.
+normalize_repo() {
+    local input
+    input="$(trim "$1")"
+    [[ -z "$input" ]] && return 1
+    input="${input%/}"
+    if [[ "$input" == *.git ]]; then
+        input="${input%.git}"
+    fi
+    input="${input#https://}"
+    input="${input#http://}"
+    input="${input#ssh://}"
+    input="${input#git@}"
+    if [[ "$input" == *":"* ]]; then
+        input="${input##*:}"
+    fi
+    input="${input#github.com/}"
+    input="${input#github.com}"
+    input="${input#/}"
+    input="${input#/}"
+    if [[ "$input" != *"/"* ]]; then
+        return 1
+    fi
+    input="${input#/}"
+    if [[ "$input" =~ [[:space:]@] ]]; then
+        return 1
+    fi
+    local org="${input%%/*}"
+    local rest="${input#*/}"
+    if [[ -z "$org" || -z "$rest" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$input"
+}
+
+do_clone() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h | --help) usage; return 0 ;;
+            *) printf 'unknown option for gc clone: %s\n' "$1" >&2; usage >&2; return 1 ;;
+        esac
+        shift
+    done
+
+    command -v git >/dev/null 2>&1 || {
+        printf 'gc: git not found\n' >&2
+        return 1
+    }
+    [[ -r "$SSH_CONFIG" ]] || {
+        printf 'gc: cannot read %s\n' "$SSH_CONFIG" >&2
+        return 1
+    }
+
+    local -a aliases=()
+    mapfile -t aliases < <(list_aliases "$SSH_CONFIG")
+    if [[ ${#aliases[@]} -eq 0 ]]; then
+        printf 'gc: no Host aliases found in %s\n' "$SSH_CONFIG" >&2
+        return 1
+    fi
+
+    local cur_label="" default_alias="" default_idx=""
+    if [[ "$PWD" == "$PROJECTS_ROOT"/* ]]; then
+        local rel="${PWD#$PROJECTS_ROOT/}"
+        cur_label="${rel%%/*}"
+        local i
+        for i in "${!aliases[@]}"; do
+            if [[ "$(strip_provider "${aliases[i]}")" == "$cur_label" ]]; then
+                default_alias="${aliases[i]}"
+                default_idx="$((i + 1))"
+                break
+            fi
+        done
+    fi
+
+    printf 'Select alias:\n'
+    local i
+    for i in "${!aliases[@]}"; do
+        local idx="$((i + 1))"
+        local mark=""
+        [[ "${aliases[i]}" == "$default_alias" ]] && mark=" (default)"
+        printf '  %d) %s%s\n' "$idx" "${aliases[i]}" "$mark"
+    done
+
+    local choice=""
+    if [[ -n "$default_idx" ]]; then
+        printf 'choice [%s]: ' "$default_idx"
+    else
+        printf 'choice: '
+    fi
+    IFS= read -r choice || true
+    choice="$(trim "$choice")"
+    if [[ -z "$choice" && -n "$default_idx" ]]; then
+        choice="$default_idx"
+    fi
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#aliases[@]} )); then
+        printf 'invalid choice: %s\n' "$choice" >&2
+        return 1
+    fi
+    local chosen="${aliases[choice - 1]}"
+
+    local repo_input=""
+    printf 'repo (org/repo or URL): '
+    IFS= read -r repo_input || true
+    repo_input="$(trim "$repo_input")"
+    if [[ -z "$repo_input" ]]; then
+        printf 'repo is required\n' >&2
+        return 1
+    fi
+    local norm
+    if ! norm="$(normalize_repo "$repo_input")"; then
+        printf 'could not parse repo: %s\n' "$repo_input" >&2
+        return 1
+    fi
+
+    local url="git@${chosen}:${norm}.git"
+    printf 'cloning %s ...\n' "$url"
+    git clone "$url"
+}
+
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        return 0
+    fi
+    case "$1" in
+        -h | --help) usage; return 0 ;;
+        clone) shift; do_clone "$@" ;;
+        *) printf 'unknown command: %s\n' "$1" >&2; usage >&2; return 1 ;;
+    esac
+}
+
+main "$@"
