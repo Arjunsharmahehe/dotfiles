@@ -7,3 +7,6 @@
 
 [includeIf "gitdir:~/Projects/work-108/"]
     path = ~/.gitconfig-work-108
+
+[includeIf "gitdir:~/Projects/work-108-dev/"]
+    path = ~/.gitconfig-work-108-dev
