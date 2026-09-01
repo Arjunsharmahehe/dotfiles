@@ -11,7 +11,7 @@
 #
 # Options:
 #   -o <file>  write to <file> instead of the repo default
-#   --auto     commit automatically without prompting (used by scripts)
+#   --auto     commit and push automatically (idempotent, safe to run anytime)
 #   -h, --help show this help
 
 set -euo pipefail
@@ -30,7 +30,7 @@ Writes the explicit pacman/yay package set to pkglist.txt (default:
 committed version.
 
   -o <file>  write to <file> instead of the repo default
-  --auto     commit automatically without prompting
+  --auto     commit and push automatically (idempotent, safe anytime)
   -h         show this help
 EOF
 }
@@ -84,6 +84,11 @@ main() {
             git -C "$REPO" add -- "$OUT"
             git -C "$REPO" commit -m "Update pkglist" >/dev/null
             printf 'committed package manifest\n'
+            if git -C "$REPO" push >/dev/null 2>&1; then
+                printf 'pushed to remote\n'
+            else
+                printf 'warning: push failed (offline or no remote)\n' >&2
+            fi
         fi
         return 0
     fi
