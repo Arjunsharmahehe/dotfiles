@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+#
+# bootstrap - provision a fresh CachyOS/Arch machine from this dotfiles repo.
+#
+# Safe by default: run with no args to just print what it would do (--check).
+# Pass --apply to actually change the system. Idempotent / re-runnable.
+#
+# What it does:
+#   - installs every package in pkglist.txt (official via pacman, AUR via yay)
+#   - symlinks bin/* from the repo into ~/.local/bin
+#   - links ~/.gitconfig and the per-profile include files
+#   - links fish config (config.fish + conf.d)
+#   - links ~/.ssh/config (private keys are never touched)
+#   - ensures ~/.local/bin is on PATH in fish config if missing
+#
+# Options:
+#   --apply     make changes (default is --check, print-only)
+#   --yes       don't prompt for confirmation in --apply mode
+#   -h, --help  show this help
+
+set -euo pipefail
+
+REPO="${DOTFILES_REPO:-$HOME/dotfiles}"
+HOME_DIR="$REPO/home"
+MANIFEST="$REPO/pkglist.txt"
+BIN_DIR="$HOME_DIR/bin"
+PKGLIST_PKG="$REPO/pkglist"
+ACTION="check"
+ASSUME_YES=""
+
+usage() {
+    cat <<'EOF'
+usage: bootstrap [--apply] [--yes] [-h]
+
+Provisions a fresh machine from this repo. Defaults to --check (plan only).
+
+  --apply  actually make changes
+  --yes    do not prompt for confirmation in --apply mode
+  -h       show this help
+EOF
+}
+
+log()  { printf '* %s\n' "$*"; }
+fail() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
+
+confirm() {
+    [[ -n "$ASSUME_YES" ]] && return 0
+    local ans
+    printf '%s? [y/N] ' "$1"
+    IFS= read -r ans
+    [[ "$ans" =~ ^[Yy] ]] || return 1
+}
+
+# symlink <source> <dest>: create/refresh a symlink, reporting intent.
+link() {
+    local src="$1" dst="$2"
+    if [[ -L "$dst" && "$(readlink -f "$dst")" == "$(readlink -f "$src")" ]]; then
+        log "ok link ok: $dst"
+        [[ "$ACTION" == "apply" ]] || return 0
+        return 0
+    fi
+    log "link $dst -> $src"
+    if [[ "$ACTION" == "apply" ]]; then
+        mkdir -p "$(dirname "$dst")"
+        ln -sfn "$src" "$dst"
+    fi
+}
+
+parse_manifest() {
+    local section="official"
+    local line
+    [[ -f "$MANIFEST" ]] || fail "missing $MANIFEST (run pkglist first)"
+    while IFS= read -r line; do
+        case "$line" in
+            '' | '#'*) continue ;;
+            '['*']') section="$(printf '%s' "$line" | tr -d '[]')" ;;
+            *) printf '%s\t%s\n' "$section" "$line" ;;
+        esac
+    done <"$MANIFEST"
+}
+
+install_packages() {
+    local section pkg count=0
+    local -a official=() aur=()
+    [[ -f "$MANIFEST" ]] || fail "missing $MANIFEST (run pkglist first)"
+    while IFS=$'\t' read -r section pkg; do
+        [[ -z "$pkg" ]] && continue
+        case "$section" in
+            official) official+=("$pkg") ;;
+            aur)      aur+=("$pkg") ;;
+        esac
+        count=$(( count + 1 ))
+    done < <(parse_manifest)
+
+    log "install ${#official[@]} official + ${#aur[@]} AUR packages"
+    if [[ "$ACTION" == "check" ]]; then
+        log "would run: pacman -S --needed --noconfirm ${official[*]:-}"
+        [[ ${#aur[@]} -gt 0 ]] && log "would run: yay -S --needed --noconfirm ${aur[*]:-}"
+        return 0
+    fi
+    command -v pacman >/dev/null || fail "pacman not found"
+    if [[ ${#official[@]} -gt 0 ]]; then
+        pacman -S --needed --noconfirm "${official[@]}"
+    fi
+    if [[ ${#aur[@]} -gt 0 ]]; then
+        command -v yay >/dev/null || fail "yay not found (install yay to install AUR packages)"
+        yay -S --needed --noconfirm "${aur[@]}"
+    fi
+}
+
+link_config() {
+    local f base
+    [[ -d "$HOME_DIR" ]] || fail "missing repo home dir: $HOME_DIR"
+    # dotfiles under repo/home that mirror $HOME paths
+    for f in "$HOME_DIR"/.gitconfig "$HOME_DIR"/.gitconfig-*; do
+        [[ -e "$f" ]] || continue
+        base="${f##*/}"
+        link "$f" "$HOME/$base"
+    done
+    link "$HOME_DIR/.ssh/config" "$HOME/.ssh/config"
+    # fish
+    link "$HOME_DIR/.config/fish/config.fish" "$HOME/.config/fish/config.fish"
+    local _d
+    [[ -d "$HOME_DIR/.config/fish/conf.d" ]] || return 0
+    for f in "$HOME_DIR"/.config/fish/conf.d/*; do
+        [[ -e "$f" ]] || continue
+        _d="$HOME/.config/fish/conf.d/${f##*/}"
+        link "$f" "$_d"
+    done
+}
+
+link_bins() {
+    local f base
+    [[ -d "$BIN_DIR" ]] || fail "missing repo bin dir: $BIN_DIR"
+    mkdir -p "$HOME/.local/bin"
+    for f in "$BIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        base="${f##*/}"
+        link "$f" "$HOME/.local/bin/$base"
+    done
+}
+
+ensure_path() {
+    local f="$HOME/.config/fish/config.fish"
+    local line='if not contains -- "$HOME/.local/bin" $PATH
+    set -gx PATH "$HOME/.local/bin" $PATH
+end'
+    if grep -qF '$HOME/.local/bin' "$f" 2>/dev/null; then
+        log "ok PATH already set in fish"
+        return 0
+    fi
+    log "add ~/.local/bin to fish PATH"
+    if [[ "$ACTION" == "apply" ]]; then
+        mkdir -p "$HOME/.config/fish"
+        cat >>"$f" <<EOF
+
+$line
+EOF
+    fi
+}
+
+main() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --apply) ACTION="apply" ;;
+            --yes)   ASSUME_YES="1" ;;
+            -h | --help) usage; return 0 ;;
+            *) printf 'unknown option: %s\n' "$1" >&2; usage >&2; return 1 ;;
+        esac
+        shift
+    done
+
+    if [[ "$ACTION" == "apply" ]]; then
+        confirm "apply bootstrap to this machine" || return 1
+    fi
+
+    log "repo=$REPO mode=$ACTION"
+    install_packages
+    link_bins
+    link_config
+    ensure_path
+
+    if [[ "$ACTION" == "check" ]]; then
+        printf '\nThis was a dry run. Re-run with --apply to make changes.\n'
+    else
+        printf '\nbootstrap done.\n'
+    fi
+}
+
+main "$@"

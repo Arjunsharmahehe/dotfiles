@@ -4,6 +4,11 @@ status --is-interactive; and source (starship init fish --print-full-init | psub
 # zoxide
 zoxide init fish | source
 
+# atuin history
+if command -q atuin
+    atuin init fish | source
+end
+
 # eza ls replacements
 alias ls 'eza --icons --group-directories-first'
 alias ll 'eza -l --icons --group-directories-first'
