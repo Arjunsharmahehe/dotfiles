@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+#
+# ssh-profiles - summarise your SSH aliases and which git identity owns each.
+#
+# Derives everything from your actual config (no hardcoded mapping):
+#   - reads SSH_CONFIG for Host / User / IdentityFile
+#   - matches an alias to a project directory under PROJECTS_ROOT/<label>
+#   - finds the email/name for that directory from git's includeIf rules,
+#     falling back to git's live resolution when the dir is a repository
+#
+# Options:
+#   --list         one line per alias (copy/paste friendly)
+#   --raw <alias>  print the raw ssh config block for an alias
+#   -h, --help     show this help
+
+set -euo pipefail
+
+SSH_CONFIG="${SSH_CONFIG:-$HOME/.ssh/config}"
+GIT_CONFIG="${GIT_CONFIG:-$HOME/.gitconfig}"
+PROJECTS_ROOT="${PROJECTS_ROOT:-$HOME/Projects}"
+PROVIDERS=(github gitlab azure bitbucket)
+
+usage() {
+    cat <<'EOF'
+usage: ssh-profiles [--list] [--raw <alias>] [-h]
+
+Summarises your SSH aliases and the git identity each directory uses.
+
+  --list         print one alias per line (copy/paste friendly)
+  --raw <alias>  print the raw ssh config block for <alias>
+  -h, --help     show this help
+EOF
+}
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s\n' "$s"
+}
+
+expand_home() {
+    case "$1" in
+        '~' | '~/'*) printf '%s\n' "${1/#\~/$HOME}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# Turn an acceptable SSH alias into the <label> used for ~/Projects/<label>.
+strip_provider() {
+    local host="$1" label="" p
+    for p in "${PROVIDERS[@]}"; do
+        label="${host##$p-}"
+        if [[ "$label" != "$host" ]]; then
+            [[ -z "$label" ]] && label="$host"
+            printf '%s\n' "$label"
+            return 0
+        fi
+    done
+    printf '%s\n' "$host"
+}
+
+# Print lines "host<User<key" for every Host block in the ssh config file.
+read_ssh_hosts() {
+    local file="$1"
+    local line="" host="" user="" key=""
+    local -a f
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        read -r -a f <<<"$line"
+        [[ ${#f[@]} -eq 0 ]] && continue
+        case "${f[0]}" in
+            '#' | '') continue ;;
+            Host)
+                [[ -n "$host" ]] && printf '%s\t%s\t%s\n' "$host" "$user" "$key"
+                host="" user="" key=""
+                host="${f[1]:-}"
+                [[ "$host" == '*' ]] && host=""
+                ;;
+            HostName) ;;
+            User)          user="${f[1]:-}" ;;
+            IdentityFile)  key="${f[1]:-}" ;;
+        esac
+    done <"$file"
+    [[ -n "$host" ]] && printf '%s\t%s\t%s\n' "$host" "$user" "$key"
+}
+
+# Build INCLUDE_MAP: "<projects-dir>" -> "<config-file>" from gitincludeIf rules.
+build_include_map() {
+    declare -gA INCLUDE_MAP=()
+    local line cur_dir="" pathfile=""
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*\[includeIf[[:space:]]*\"gitdir:(.*)\"\] ]]; then
+            cur_dir="${BASH_REMATCH[1]%/}"
+            cur_dir="$(expand_home "$cur_dir")"
+            pathfile=""
+        elif [[ -n "$cur_dir" && "$line" =~ ^[[:space:]]*path[[:space:]]*=[[:space:]]*(.*) ]]; then
+            pathfile="$(expand_home "${BASH_REMATCH[1]}")"
+            INCLUDE_MAP["$cur_dir"]="$pathfile"
+            cur_dir="" pathfile=""
+        fi
+    done <"$GIT_CONFIG"
+}
+
+# identity_of <label> <key> -> prints "<value>"; empty on failure.
+identity_of() {
+    local label="$1" key="$2" dir repo v
+    dir="$PROJECTS_ROOT/$label"
+    if v="$(git -C "$dir" rev-parse --is-inside-work-tree 2>/dev/null)" && [[ "$v" == "true" ]]; then
+        if git -C "$dir" config --get "$key" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    local cfg="${INCLUDE_MAP[$dir]:-}"
+    if [[ -n "$cfg" && -r "$cfg" ]]; then
+        if v="$(grep -m1 -E "^[[:space:]]*${key##*.}[[:space:]]*=" "$cfg")"; then
+            printf '%s\n' "$(trim "${v#*=}")"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+main() {
+    local mode="table" raw_alias=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --list) mode="list" ;;
+            --raw) mode="raw"; shift; raw_alias="${1:-}" ;;
+            -h | --help) usage; return 0 ;;
+            *) printf 'unknown option: %s\n' "$1" >&2; usage >&2; return 1 ;;
+        esac
+        shift
+    done
+
+    if [[ "$mode" == "raw" ]]; then
+        if [[ -z "$raw_alias" ]]; then
+            printf 'usage: ssh-profiles --raw <alias>\n' >&2
+            return 1
+        fi
+        awk -v want="$raw_alias" '
+            function match_host(line) {
+                line = line; sub(/^[[:space:]]*Host[[:space:]]+/, "", line)
+                n = split(line, parts, /[[:space:]]+/)
+                for (i = 1; i <= n; i++) if (parts[i] == want) return 1
+                return 0
+            }
+            /^[[:space:]]*Host[[:space:]]+[^*]/ && $0 !~ /^[[:space:]]*HostName/ {
+                inblock = match_host($0)
+            }
+            inblock { print }
+        ' "$SSH_CONFIG"
+        return 0
+    fi
+
+    build_include_map
+
+    local host user key label dir email name
+    local -a rows=()
+    while IFS=$'\t' read -r host user key; do
+        [[ -z "$host" ]] && continue
+        label="$(strip_provider "$host")"
+        dir="$PROJECTS_ROOT/$label"
+        email="$(identity_of "$label" user.email)" || email="—"
+        name="$(identity_of "$label" user.name)" || name="—"
+        rows+=("${host}|${email}|${name}|${dir}|${key}")
+    done < <(read_ssh_hosts "$SSH_CONFIG")
+
+    if [[ "$mode" == "list" ]]; then
+        local h e n d k
+        for r in "${rows[@]}"; do
+            IFS='|' read -r h e n d k <<<"$r"
+            printf '%-22s email=%s  dir=%s  key=%s\n' "$h" "$e" "$d" "$k"
+        done
+        return 0
+    fi
+
+    printf '%-22s  %-32s  %-16s  %-20s  %s\n' 'ALIAS' 'EMAIL' 'NAME' 'PROJECT DIRECTORY' 'SSH KEY'
+    printf '%-22s  %-32s  %-16s  %-20s  %s\n' \
+        '----------------------' '--------------------------------' '----------------' '--------------------' '-----------------------'
+    local h e n d k
+    for r in "${rows[@]}"; do
+        IFS='|' read -r h e n d k <<<"$r"
+        printf '%-22s  %-32s  %-16s  %-20s  %s\n' "$h" "$e" "$n" "$d" "$k"
+    done
+}
+
+main "$@"
