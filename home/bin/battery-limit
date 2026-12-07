@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+#
+# battery-limit - toggle Motorola/Lenovo firmware charge cap.
+#
+# Your motobook 60 (Ideapad platform) has no arbitrary 80% slider on Linux.
+# It has a firmware-fixed cap (60-80% depending on model, commonly 60%):
+#   conservation_mode = 1  +  charge_types = Long_Life  -> capped
+#   conservation_mode = 0  +  charge_types = Standard   -> 100%
+#
+# This script uses UPower's EnableChargeThreshold over D-Bus, so it works
+# WITHOUT sudo (polkit authorizes it). Setting resets on reboot unless you
+# install the systemd service (see ~/battery-conservation.service).
+#
+# Usage:
+#   battery-limit                  show status (same as status)
+#   battery-limit status           show cap state + battery state
+#   battery-limit home             enable cap (docked / plugged 24/7)
+#   battery-limit travel           disable cap (100% for travel)
+#   battery-limit toggle           flip current state
+#   battery-limit -h               show this help
+#
+# Aliases: home = docked = limit = on = 60 = 80
+#          travel = go = full = off = 100
+#
+# Examples:
+#   battery-limit home     # leaving it plugged in
+#   battery-limit travel   # need full charge before going out
+#   battery-limit          # check what is active
+
+set -euo pipefail
+
+CONSERVATION="/sys/bus/platform/devices/VPC2004:00/conservation_mode"
+CHARGE_TYPES="/sys/class/power_supply/BAT0/charge_types"
+
+usage() {
+    sed -n '2,/^$/p' "$0" | sed 's/^# \?//'
+}
+
+# Find the UPower battery object path (usually .../battery_BAT0).
+bat_path() {
+    local p
+    p="$(upower -e 2>/dev/null | grep -i -m1 'battery_' || true)"
+    if [[ -z "$p" ]]; then
+        p="/org/freedesktop/UPower/devices/battery_BAT0"
+    fi
+    printf '%s\n' "$p"
+}
+
+is_enabled() {
+    local val
+    val="$(busctl --system get-property org.freedesktop.UPower "$(bat_path)" \
+        org.freedesktop.UPower.Device ChargeThresholdEnabled 2>/dev/null || echo "b false")"
+    [[ "$val" == *"true"* ]]
+}
+
+set_limit() {
+    local enable="$1"   # "true" or "false"
+    local bp
+    bp="$(bat_path)"
+    if ! busctl --system call org.freedesktop.UPower "$bp" \
+        org.freedesktop.UPower.Device EnableChargeThreshold "b" "$enable" 2>&1; then
+        printf 'battery-limit: UPower call failed.\n' >&2
+        printf 'Fallback (needs sudo):\n' >&2
+        if [[ "$enable" == "true" ]]; then
+            printf '  echo 1 | sudo tee %s\n' "$CONSERVATION" >&2
+            printf '  echo Long_Life | sudo tee %s\n' "$CHARGE_TYPES" >&2
+        else
+            printf '  echo 0 | sudo tee %s\n' "$CONSERVATION" >&2
+            printf '  echo Standard | sudo tee %s\n' "$CHARGE_TYPES" >&2
+        fi
+        return 1
+    fi
+}
+
+show_status() {
+    local cons="unknown" ctype="unknown" enabled="unknown" pct="?" state="?"
+    [[ -r "$CONSERVATION" ]] && cons="$(cat "$CONSERVATION" 2>/dev/null)"
+    [[ -r "$CHARGE_TYPES" ]] && ctype="$(cat "$CHARGE_TYPES" 2>/dev/null)"
+    if is_enabled; then enabled="yes"; else enabled="no"; fi
+    pct="$(upower -i "$(bat_path)" 2>/dev/null | awk -F: '/percentage/ {gsub(/ /,"",$2); print $2; exit}')"
+    state="$(upower -i "$(bat_path)" 2>/dev/null | awk -F: '/state/ {gsub(/^ +/,"",$2); print $2; exit}')"
+
+    printf 'cap enabled:      %s\n' "$enabled"
+    printf 'conservation:     %s  (1=capped, 0=100%%)\n' "$cons"
+    printf 'charge_types:     %s\n' "$ctype"
+    printf 'battery:          %s  %s\n' "${pct:-?}" "${state:-}"
+    echo
+    if [[ "$enabled" == "yes" ]]; then
+        printf 'mode: DOCKED - charge stops at firmware cap (60-80%%, likely ~60%%).\n'
+        printf 'Good for 24/7 plugged in. Run `battery-limit travel` before a trip.\n'
+    else
+        printf 'mode: TRAVEL - charges to 100%%.\n'
+        printf 'Run `battery-limit home` when back at the desk.\n'
+    fi
+    if [[ ! -f /etc/systemd/system/battery-conservation.service ]]; then
+        printf '\nnote: resets on reboot. Install persistence with:\n'
+        printf '  sudo cp ~/battery-conservation.service /etc/systemd/system/\n'
+        printf '  sudo cp ~/99-battery-conservation.rules /etc/udev/rules.d/\n'
+        printf '  sudo systemctl daemon-reload && sudo systemctl enable --now battery-conservation.service\n'
+    fi
+}
+
+main() {
+    local cmd="${1:-status}"
+    case "$cmd" in
+        -h | --help | help) usage; return 0 ;;
+        status | st | "") show_status; return 0 ;;
+        home | docked | limit | on | 60 | 80)
+            set_limit true
+            echo "---"
+            show_status
+            ;;
+        travel | go | full | off | 100)
+            set_limit false
+            echo "---"
+            show_status
+            ;;
+        toggle)
+            if is_enabled; then
+                set_limit false
+            else
+                set_limit true
+            fi
+            echo "---"
+            show_status
+            ;;
+        *)
+            printf 'unknown command: %s\n' "$cmd" >&2
+            usage >&2
+            return 1
+            ;;
+    esac
+}
+
+main "$@"

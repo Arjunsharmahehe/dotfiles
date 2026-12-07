@@ -1,0 +1,707 @@
+#!/usr/bin/env bash
+#
+# ports - view listening ports and kill processes hogging them.
+#
+# Designed for CachyOS/Hyprland dev workflows: Node/Java/Python servers
+# and docker-proxy clashes. CLI only, no fzf, no privileged ports.
+#
+# Usage:
+#   ports                  list all listening TCP ports
+#   ports 3000             show only port 3000
+#   ports --kill 3000      kill process on port 3000 (interactive confirm)
+#   ports 3000 --kill      same (positional port before flag)
+#   ports --kill 3000 -f   kill without confirmation
+#   ports -u               include UDP
+#   ports -a               include non-LISTEN states
+#
+# Examples:
+#   ports                  # table of all listeners
+#   ports 5173             # is vite running?
+#   ports --kill 3000      # dev server stuck? kill it
+#   ports -u 5353          # check mDNS / udp
+
+set -euo pipefail
+
+INCLUDE_UDP=""
+INCLUDE_ALL=""
+DO_KILL=""
+FORCE=""
+PORT=""
+
+usage() {
+    cat <<'EOF'
+usage: ports [options] [PORT]
+       ports --kill PORT [options]
+
+View listening ports and kill processes on them.
+
+  [PORT]          filter to a single port (e.g. 3000)
+
+options:
+  -k, --kill      kill process(es) listening on PORT
+  -f, --force     skip confirmation (use with --kill)
+  -u, --udp       include UDP listeners (default: TCP only)
+  -a, --all       show all socket states (default: LISTEN only)
+  -h, --help      show this help
+
+examples:
+  ports                list all listening TCP ports
+  ports 3000           show what is on :3000
+  ports --kill 3000    kill process on :3000
+  ports -u             include UDP (5353 mDNS etc.)
+
+notes:
+  - Uses `ss -tulpn` (no extra deps). No sudo needed for your own processes.
+  - Table is responsive: STATE, then PROTO are hidden on narrow terminals.
+  - Docker containers appear as `docker-proxy`; if detected you will be
+    prompted to use `docker ps/stop` instead of just killing the proxy.
+  - Privileged ports (<1024) are intentionally not handled; use sudo manually
+    if you really need them.
+EOF
+}
+
+# Check if string is a valid non-privileged port
+is_valid_port() {
+    local p="$1"
+    [[ "$p" =~ ^[0-9]+$ ]] || return 1
+    (( p >= 1024 && p <= 65535 )) || return 1
+    return 0
+}
+
+# ── unicode table helpers ─────────────────────────────────────────────
+# repeat a (possibly multi-byte) char N times
+_table_repeat() {
+    local char="$1" count="$2" s
+    printf -v s '%*s' "$count" ''
+    s=${s// /$char}
+    printf '%s' "$s"
+}
+
+# print a border line: left mid right fill widths...
+# usage: _table_border "┌" "┬" "┐" "─" w1 w2 w3 w4 w5
+_table_border() {
+    local left="$1" mid="$2" right="$3" fill="$4"
+    shift 4
+    local -a ws=("$@")
+    local i
+    printf '%s' "$left"
+    for i in "${!ws[@]}"; do
+        _table_repeat "$fill" $(( ws[i] + 2 ))
+        if (( i < ${#ws[@]} - 1 )); then
+            printf '%s' "$mid"
+        else
+            printf '%s\n' "$right"
+        fi
+    done
+}
+
+# print a data row with │ separators, left-aligned, padded to widths
+# usage: _table_row w1 w2 w3 w4 w5 c1 c2 c3 c4 c5
+_table_row() {
+    local w1="$1" w2="$2" w3="$3" w4="$4" w5="$5"
+    shift 5
+    local c1="$1" c2="$2" c3="$3" c4="$4" c5="$5"
+    printf '│ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │\n' "$w1" "$c1" "$w2" "$c2" "$w3" "$c3" "$w4" "$c4" "$w5" "$c5"
+}
+
+# render a full unicode table from collected arrays (global namerefs)
+# expects widths w_proto w_addr w_pid w_state w_proc and arrays
+_table_render() {
+    local w_proto="$1" w_addr="$2" w_pid="$3" w_state="$4" w_proc="$5"
+    shift 5
+    # remaining args are array names: proto addr pid state proc
+    local proto_arr="$1" addr_arr="$2" pid_arr="$3" state_arr="$4" proc_arr="$5"
+    local -n _p="$proto_arr" _a="$addr_arr" _id="$pid_arr" _s="$state_arr" _pr="$proc_arr"
+
+    _table_border "┌" "┬" "┐" "─" "$w_proto" "$w_addr" "$w_pid" "$w_state" "$w_proc"
+    _table_row "$w_proto" "$w_addr" "$w_pid" "$w_state" "$w_proc" "PROTO" "ADDRESS:PORT" "PID" "STATE" "PROCESS"
+    _table_border "├" "┼" "┤" "─" "$w_proto" "$w_addr" "$w_pid" "$w_state" "$w_proc"
+    local i
+    for i in "${!_p[@]}"; do
+        _table_row "$w_proto" "$w_addr" "$w_pid" "$w_state" "$w_proc" "${_p[i]}" "${_a[i]}" "${_id[i]}" "${_s[i]}" "${_pr[i]}"
+    done
+    _table_border "└" "┴" "┘" "─" "$w_proto" "$w_addr" "$w_pid" "$w_state" "$w_proc"
+}
+
+# ── responsive table (hide low-priority columns on narrow terminals) ──
+# Hide order: STATE -> PROTO. ADDRESS:PORT + PID + PROCESS always kept.
+# Measure the terminal panel width before rendering.
+# Order: explicit $COLUMNS, controlling terminal (/dev/tty, works even when
+# stdout is piped), stdin, tput, fallback 80. Never bypasses: piped output
+# still fits the panel it will be viewed in.
+_table_term_width() {
+    if [[ -n "${COLUMNS:-}" && "${COLUMNS:-}" =~ ^[0-9]+$ ]] && (( COLUMNS > 0 )); then
+        printf '%s\n' "$COLUMNS"
+        return 0
+    fi
+    local sz w
+    if sz="$(stty size 2>/dev/null < /dev/tty)" && [[ "$sz" =~ ([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+        w="${BASH_REMATCH[2]}"
+        if (( w > 0 )); then
+            printf '%s\n' "$w"
+            return 0
+        fi
+    fi
+    if sz="$(stty size 2>/dev/null)" && [[ "$sz" =~ ([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+        w="${BASH_REMATCH[2]}"
+        if (( w > 0 )); then
+            printf '%s\n' "$w"
+            return 0
+        fi
+    fi
+    if command -v tput >/dev/null 2>&1 && w="$(tput cols 2>/dev/null)" && [[ "$w" =~ ^[0-9]+$ ]] && (( w > 0 )); then
+        printf '%s\n' "$w"
+        return 0
+    fi
+    printf '80\n'
+}
+_table_width() {
+    # usage: _table_width w1 w2 ... -> total display width
+    local sum=0 n=$#
+    local w
+    for w in "$@"; do (( sum += w )); done
+    printf '%s\n' $(( sum + 3 * n + 1 ))
+}
+_table_truncate_cell() {
+    # usage: _table_truncate_cell <string> <max> -> string fit in max cols (ellipsis)
+    local s="$1" max="$2"
+    if (( max < 1 )); then
+        printf '\n'
+        return 0
+    fi
+    if (( ${#s} <= max )); then
+        printf '%s\n' "$s"
+        return 0
+    fi
+    if (( max == 1 )); then
+        printf '…\n'
+        return 0
+    fi
+    printf '%s…\n' "${s:0:max-1}"
+}
+_table_print_row() {
+    # usage: _table_print_row w1 w2 ... -- c1 c2 ...
+    local -a ws=()
+    while (( $# > 0 )) && [[ "$1" != "--" ]]; do ws+=("$1"); shift; done
+    [[ "${1:-}" == "--" ]] && shift
+    local -a cs=("$@")
+    printf '│'
+    local i
+    for i in "${!ws[@]}"; do
+        printf ' %-*s │' "${ws[i]}" "${cs[i]:-}"
+    done
+    printf '\n'
+}
+_table_column_name() {
+    case "$1" in
+        0) printf 'PROTO\n' ;;
+        1) printf 'ADDRESS:PORT\n' ;;
+        2) printf 'PID\n' ;;
+        3) printf 'STATE\n' ;;
+        4) printf 'PROCESS\n' ;;
+    esac
+}
+# _table_pick_visible <term_width> w0 w1 w2 w3 w4 -> space-separated visible indices
+_table_pick_visible() {
+    local term="$1"
+    shift
+    local -a ws=("$@")
+    local -a vis=(0 1 2 3 4)
+    local h
+    for h in 3 0; do
+        local -a cur_w=()
+        local v
+        for v in "${vis[@]}"; do cur_w+=("${ws[v]}"); done
+        if (( $(_table_width "${cur_w[@]}") <= term )); then
+            break
+        fi
+        local -a next=()
+        for v in "${vis[@]}"; do [[ "$v" == "$h" ]] || next+=("$v"); done
+        vis=("${next[@]}")
+    done
+    printf '%s\n' "${vis[*]}"
+}
+# _table_fit_widths <term_width> <widths_var> [fixed_pos] -> shrinks widths in place
+# fixed_pos (optional): index into the widths array that is never shrunk
+# (used for PID — a truncated PID is misleading). Returns 1 when nothing
+# to do or when even the flexible columns cannot fit (caller falls back).
+_table_fit_widths() {
+    local term="$1" widths_var="$2" fixed_pos="${3:-}"
+    local -n _fw="$widths_var"
+    local needed
+    needed="$(_table_width "${_fw[@]}")"
+    if (( needed <= term )); then
+        return 1
+    fi
+    local n="${#_fw[@]}"
+    local fixed_sum=0 flex_count=0 flex_sum=0
+    local i
+    for i in "${!_fw[@]}"; do
+        if [[ -n "$fixed_pos" && "$i" == "$fixed_pos" ]]; then
+            (( fixed_sum += _fw[i] ))
+        else
+            (( flex_count++ ))
+            (( flex_sum += _fw[i] ))
+        fi
+    done
+    local avail=$(( term - 3 * n - 1 - fixed_sum ))
+    local min_each=4
+    if (( flex_count == 0 || flex_sum <= 0 || avail < flex_count * min_each )); then
+        return 1
+    fi
+    local total=0
+    for i in "${!_fw[@]}"; do
+        [[ -n "$fixed_pos" && "$i" == "$fixed_pos" ]] && continue
+        local scaled=$(( _fw[i] * avail / flex_sum ))
+        (( scaled < min_each )) && scaled="$min_each"
+        _fw[i]="$scaled"
+        (( total += scaled ))
+    done
+    # fix rounding so flexible total <= avail (shrink widest first)
+    while (( total > avail )); do
+        local widest=-1
+        for i in "${!_fw[@]}"; do
+            [[ -n "$fixed_pos" && "$i" == "$fixed_pos" ]] && continue
+            (( _fw[i] > min_each )) || continue
+            if (( widest < 0 || _fw[i] > _fw[widest] )); then
+                widest="$i"
+            fi
+        done
+        (( widest < 0 )) && break
+        (( _fw[widest]-- ))
+        (( total-- ))
+    done
+    return 0
+}
+# _table_render_visible w_proto w_addr w_pid w_state w_proc vis_csv a_proto a_addr a_pid a_state a_proc [truncate=0/1]
+# Renders header + rows for visible columns only. Truncates cells if requested.
+_table_render_visible() {
+    local w_proto="$1" w_addr="$2" w_pid="$3" w_state="$4" w_proc="$5"
+    local vis_csv="$6"
+    local a_proto="$7" a_addr="$8" a_pid="$9" a_state="${10}" a_proc="${11}"
+    local do_trunc="${12:-0}"
+    local -n _p="$a_proto" _a="$a_addr" _id="$a_pid" _s="$a_state" _pr="$a_proc"
+    local -a all_w=("$w_proto" "$w_addr" "$w_pid" "$w_state" "$w_proc")
+    local -a all_h=("PROTO" "ADDRESS:PORT" "PID" "STATE" "PROCESS")
+    local -a vis=()
+    # shellcheck disable=SC2206
+    vis=($vis_csv)
+    local -a vw=() vh=()
+    local v
+    for v in "${vis[@]}"; do vw+=("${all_w[v]}"); vh+=("${all_h[v]}"); done
+    if (( do_trunc )); then
+        # PID (column 2) is never truncated: a shortened PID is misleading
+        # and this table feeds the kill flow. Shrink the rest around it.
+        local _term_now="$(_table_term_width)" _pid_pos=-1 _pi
+        for _pi in "${!vis[@]}"; do [[ "${vis[_pi]}" == "2" ]] && _pid_pos="$_pi" && break; done
+        if (( _pid_pos >= 0 )) && ! _table_fit_widths "$_term_now" vw "$_pid_pos"; then
+            _table_fit_widths "$_term_now" vw || true
+        elif (( _pid_pos < 0 )); then
+            _table_fit_widths "$_term_now" vw || true
+        fi
+        local i
+        for i in "${!vh[@]}"; do vh[i]="$(_table_truncate_cell "${vh[i]}" "${vw[i]}")"; done
+    fi
+    _table_border "┌" "┬" "┐" "─" "${vw[@]}"
+    _table_print_row "${vw[@]}" -- "${vh[@]}"
+    _table_border "├" "┼" "┤" "─" "${vw[@]}"
+    local i r
+    for r in "${!_p[@]}"; do
+        local -a all_c=("${_p[r]}" "${_a[r]}" "${_id[r]}" "${_s[r]}" "${_pr[r]}")
+        local -a vc=()
+        for v in "${vis[@]}"; do vc+=("${all_c[v]}"); done
+        if (( do_trunc )); then
+            for i in "${!vc[@]}"; do vc[i]="$(_table_truncate_cell "${vc[i]}" "${vw[i]}")"; done
+        fi
+        _table_print_row "${vw[@]}" -- "${vc[@]}"
+    done
+    _table_border "└" "┴" "┘" "─" "${vw[@]}"
+}
+# _table_hidden_hint <visible_csv> -> "  (hidden: ...)" or empty
+_table_hidden_hint() {
+    local vis_csv="$1"
+    local -a vis=()
+    # shellcheck disable=SC2206
+    vis=($vis_csv)
+    local -a hidden=()
+    local c v found
+    for c in 3 0; do
+        found=0
+        for v in "${vis[@]}"; do [[ "$v" == "$c" ]] && found=1 && break; done
+        (( found )) || hidden+=("$(_table_column_name "$c")")
+    done
+    if (( ${#hidden[@]} == 0 )); then
+        return 1
+    fi
+    local joined="${hidden[0]}"
+    local i
+    for (( i = 1; i < ${#hidden[@]}; i++ )); do joined="$joined, ${hidden[i]}"; done
+    printf '  (hidden: %s — narrow terminal)\n' "$joined"
+    return 0
+}
+
+# legacy header kept for single-line kill preview without full table (not used)
+header() {
+    printf '%-6s %-22s %-7s %-6s %s\n' "PROTO" "ADDRESS:PORT" "PID" "STATE" "PROCESS"
+    printf '%-6s %-22s %-7s %-6s %s\n' "------" "----------------------" "-------" "------" "-------"
+}
+
+# List ports using ss. Args: optional port filter
+list_ports() {
+    local filter_port="${1:-}"
+    # Always use ss forms that include Netid column for stable parsing.
+    # -tulpn = tcp+udp LISTEN, -tunap = tcp+udp all states (no LISTEN filter)
+    # For TCP-only we still use tulpn/tunap and filter later, because -tlpn
+    # omits the Netid column and breaks awk $5 parsing.
+    local ss_args=()
+    if [[ -n "$INCLUDE_ALL" ]]; then
+        ss_args=(-tunap)
+    else
+        ss_args=(-tulpn)
+    fi
+
+    local ss_out
+    if ! ss_out="$(ss "${ss_args[@]}" 2>&1)"; then
+        printf 'ports: ss failed: %s\n' "$ss_out" >&2
+        return 1
+    fi
+
+    # Filter to TCP only if UDP not requested (ss -tulpn includes udp)
+    if [[ -z "$INCLUDE_UDP" ]]; then
+        local hdr body_filtered
+        hdr="$(printf '%s\n' "$ss_out" | head -n1)"
+        body_filtered="$(printf '%s\n' "$ss_out" | tail -n +2 | grep -E '^tcp' || true)"
+        ss_out="$(printf '%s\n%s\n' "$hdr" "$body_filtered")"
+    fi
+
+    # Filter to specific port if requested (match :PORT with word boundary)
+    if [[ -n "$filter_port" ]]; then
+        # keep header, grep body
+        local hdr
+        hdr="$(printf '%s\n' "$ss_out" | head -n1)"
+        local body
+        body="$(printf '%s\n' "$ss_out" | tail -n +2 | grep -E "[:.]${filter_port}([[:space:]]|\$)" || true)"
+        if [[ -z "$body" ]]; then
+            printf 'No process listening on port %s\n' "$filter_port"
+            printf '(tried: ss %s)\n' "${ss_args[*]}"
+            if command -v docker >/dev/null 2>&1; then
+                local d
+                d="$(docker ps --format '{{.ID}} {{.Names}} {{.Ports}}' 2>/dev/null | grep -E "0.0.0.0:${filter_port}->|:${filter_port}->|:${filter_port}[^0-9]" || true)"
+                if [[ -n "$d" ]]; then
+                    printf '\nDocker containers publishing this port:\n%s\n' "$d"
+                    printf 'Try: docker ps --filter publish=%s  &&  docker stop <id>\n' "$filter_port"
+                fi
+            fi
+            return 0
+        fi
+        ss_out="$(printf '%s\n%s\n' "$hdr" "$body")"
+    fi
+
+    # Pretty print: parse ss output into unicode table with dynamic widths
+    # ss columns: Netid State Recv-Q ... Local Address:Port ... Process
+    local -a rows_proto=() rows_addr=() rows_pid=() rows_state=() rows_proc=()
+    local w_proto=5 w_addr=12 w_pid=3 w_state=5 w_proc=7  # header lengths
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        local proto state local_addr proc pid
+        proto="$(awk '{print $1}' <<<"$line")"
+        state="$(awk '{print $2}' <<<"$line")"
+        local_addr="$(awk '{print $5}' <<<"$line")"
+        pid="$(grep -oP 'pid=\K[0-9]+' <<<"$line" | head -n1 || true)"
+        proc="$(grep -oP 'users:\(\("\K[^"]+' <<<"$line" | head -n1 || true)"
+        if [[ -z "$pid" ]]; then
+            pid="-"
+            if [[ -z "$proc" ]]; then
+                proc="(kernel/system)"
+            fi
+        fi
+        [[ -z "$proc" ]] && proc="-"
+        [[ -z "$local_addr" ]] && local_addr="-"
+        rows_proto+=("$proto")
+        rows_addr+=("$local_addr")
+        rows_pid+=("$pid")
+        rows_state+=("$state")
+        rows_proc+=("$proc")
+        (( ${#proto} > w_proto )) && w_proto=${#proto}
+        (( ${#local_addr} > w_addr )) && w_addr=${#local_addr}
+        (( ${#pid} > w_pid )) && w_pid=${#pid}
+        (( ${#state} > w_state )) && w_state=${#state}
+        (( ${#proc} > w_proc )) && w_proc=${#proc}
+    done <<<"$(printf '%s\n' "$ss_out" | tail -n +2)"
+
+    if (( ${#rows_proto[@]} == 0 )); then
+        printf 'No rows to display.\n'
+        return 0
+    fi
+
+    # Responsive: measure panel, size columns to longest element, fit.
+    local _term _vis _need_trunc=0
+    _term="$(_table_term_width)"
+    _vis="$(_table_pick_visible "$_term" "$w_proto" "$w_addr" "$w_pid" "$w_state" "$w_proc")"
+    # shellcheck disable=SC2206
+    local -a _vis_arr=($_vis)
+    local -a _all_w=("$w_proto" "$w_addr" "$w_pid" "$w_state" "$w_proc")
+    local -a _vw_check=()
+    local _vc
+    for _vc in "${_vis_arr[@]}"; do _vw_check+=("${_all_w[_vc]}"); done
+    if (( $(_table_width "${_vw_check[@]}") > _term )); then
+        _need_trunc=1
+    fi
+    _table_render_visible "$w_proto" "$w_addr" "$w_pid" "$w_state" "$w_proc" "$_vis" \
+        rows_proto rows_addr rows_pid rows_state rows_proc "$_need_trunc"
+    _table_hidden_hint "$_vis" || true
+
+    # Also print raw ss line for power users if they want to see fd etc. as comment?
+    # Keep it minimal; raw can be seen via ss directly.
+
+    # Docker hint if filtered and docker-proxy involved
+    if [[ -n "$filter_port" ]] && grep -q "docker-proxy" <<<"$ss_out"; then
+        printf '\nNote: docker-proxy is holding :%s. Prefer:\n' "$filter_port"
+        printf '  docker ps --filter publish=%s\n' "$filter_port"
+        printf '  docker stop <container>\n'
+        printf 'Killing docker-proxy alone will be restarted by Docker.\n'
+    fi
+}
+
+# Find PIDs for a given port (tcp then udp if requested)
+find_pids() {
+    local port="$1"
+    local pids=""
+    # tcp
+    pids="$(ss -tlnpH "sport = :$port" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | sort -u || true)"
+    if [[ -z "$pids" && -n "$INCLUDE_UDP" ]]; then
+        local udp_pids
+        udp_pids="$(ss -ulnpH "sport = :$port" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | sort -u || true)"
+        if [[ -n "$udp_pids" ]]; then
+            pids="$udp_pids"
+        fi
+    fi
+    # Fallback: grep from full ss if sport filter missed (older ss)
+    if [[ -z "$pids" ]]; then
+        local ss_out
+        ss_out="$(ss -tulpn 2>/dev/null | grep -E "[:.]${port}([[:space:]]|\$)" || true)"
+        if [[ -n "$ss_out" ]]; then
+            pids="$(grep -oP 'pid=\K[0-9]+' <<<"$ss_out" | sort -u || true)"
+        fi
+    fi
+    printf '%s\n' "$pids"
+}
+
+kill_port() {
+    local port="$1"
+
+    if ! is_valid_port "$port"; then
+        if [[ "$port" =~ ^[0-9]+$ ]] && (( port < 1024 )); then
+            printf 'ports: refusing privileged port %s (<1024). Use sudo manually if needed.\n' "$port" >&2
+            return 1
+        fi
+        printf 'ports: invalid port: %s (expected 1024-65535)\n' "$port" >&2
+        return 1
+    fi
+
+    local pids
+    pids="$(find_pids "$port")"
+
+    if [[ -z "$pids" ]]; then
+        printf 'No process found listening on port %s\n' "$port"
+        if command -v docker >/dev/null 2>&1; then
+            local d
+            d="$(docker ps --format '{{.ID}} {{.Names}} {{.Ports}}' 2>/dev/null | grep -E "0.0.0.0:${port}->|:${port}->" || true)"
+            if [[ -n "$d" ]]; then
+                printf 'But Docker is publishing it:\n%s\n' "$d"
+                printf 'Try: docker stop <id>\n'
+            fi
+        fi
+        return 1
+    fi
+
+    printf 'Port %s is used by:\n' "$port"
+    # collect rows for unicode table
+    local -a k_proto=() k_addr=() k_pid=() k_state=() k_cmd=()
+    local kw_proto=5 kw_addr=12 kw_pid=3 kw_state=5 kw_proc=7
+    for pid in $pids; do
+        local info cmd proto local_addr state
+        info="$(ss -tulpn 2>/dev/null | grep -E "pid=${pid}[^0-9]" | grep -E "[:.]${port}([[:space:]]|\$)" | head -n1 || true)"
+        if [[ -n "$info" ]]; then
+            proto="$(awk '{print $1}' <<<"$info")"
+            state="$(awk '{print $2}' <<<"$info")"
+            local_addr="$(awk '{print $5}' <<<"$info")"
+        else
+            proto="tcp"
+            state="LISTEN"
+            local_addr="*:${port}"
+        fi
+        if ps -p "$pid" >/dev/null 2>&1; then
+            cmd="$(ps -p "$pid" -o comm= 2>/dev/null | head -n1 || true)"
+            [[ -z "$cmd" ]] && cmd="$(ps -p "$pid" -o args= 2>/dev/null | head -n1 || true)"
+        else
+            cmd="(exited)"
+        fi
+        k_proto+=("$proto")
+        k_addr+=("$local_addr")
+        k_pid+=("$pid")
+        k_state+=("$state")
+        k_cmd+=("$cmd")
+        (( ${#proto} > kw_proto )) && kw_proto=${#proto}
+        (( ${#local_addr} > kw_addr )) && kw_addr=${#local_addr}
+        (( ${#pid} > kw_pid )) && kw_pid=${#pid}
+        (( ${#state} > kw_state )) && kw_state=${#state}
+        (( ${#cmd} > kw_proc )) && kw_proc=${#cmd}
+        if [[ "$cmd" == *"docker-proxy"* ]]; then
+            # will print hint after table
+            :
+        fi
+    done
+    # Responsive kill preview: same fit logic as list mode.
+    local _term _vis _need_trunc=0
+    _term="$(_table_term_width)"
+    _vis="$(_table_pick_visible "$_term" "$kw_proto" "$kw_addr" "$kw_pid" "$kw_state" "$kw_proc")"
+    # shellcheck disable=SC2206
+    local -a _vis_arr=($_vis)
+    local -a _all_w=("$kw_proto" "$kw_addr" "$kw_pid" "$kw_state" "$kw_proc")
+    local -a _vw_check=()
+    local _vc
+    for _vc in "${_vis_arr[@]}"; do _vw_check+=("${_all_w[_vc]}"); done
+    if (( $(_table_width "${_vw_check[@]}") > _term )); then
+        _need_trunc=1
+    fi
+    _table_render_visible "$kw_proto" "$kw_addr" "$kw_pid" "$kw_state" "$kw_proc" "$_vis" \
+        k_proto k_addr k_pid k_state k_cmd "$_need_trunc"
+    _table_hidden_hint "$_vis" || true
+    # docker hint per-row after table
+    for c in "${k_cmd[@]}"; do
+        if [[ "$c" == *"docker-proxy"* ]]; then
+            printf '  -> This is Docker. Consider: docker ps --filter publish=%s\n' "$port"
+            break
+        fi
+    done
+
+    # Docker warning
+    if ps -p $pids -o comm= 2>/dev/null | grep -q "docker-proxy"; then
+        printf '\nWarning: one or more PIDs are docker-proxy. Killing it will restart.\n'
+        printf 'Prefer: docker ps --filter publish=%s && docker stop <id>\n' "$port"
+    fi
+
+    local answer="y"
+    if [[ -z "$FORCE" ]]; then
+        printf '\nKill %d process(es) on port %s? [y/N] ' "$(wc -w <<<"$pids")" "$port"
+        IFS= read -r answer || true
+        answer="$(tr '[:upper:]' '[:lower:]' <<<"$answer")"
+        if [[ "$answer" != "y" && "$answer" != "yes" ]]; then
+            printf 'Aborted.\n'
+            return 0
+        fi
+    fi
+
+    local pid failed=""
+    for pid in $pids; do
+        if ! ps -p "$pid" >/dev/null 2>&1; then
+            printf 'PID %s already exited\n' "$pid"
+            continue
+        fi
+        local comm
+        comm="$(ps -p "$pid" -o comm= 2>/dev/null | tr -d '\n' || true)"
+        printf 'Killing PID %s (%s) with SIGTERM... ' "$pid" "$comm"
+        if kill -15 "$pid" 2>/dev/null; then
+            printf 'sent.\n'
+        else
+            printf 'failed (permission denied? try running with appropriate user)\n' >&2
+            failed="$failed $pid"
+            continue
+        fi
+        # Wait briefly then check
+        local i
+        for i in 1 2 3; do
+            if ! ps -p "$pid" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.5
+        done
+        if ps -p "$pid" >/dev/null 2>&1; then
+            printf '  PID %s still alive, sending SIGKILL... ' "$pid"
+            if kill -9 "$pid" 2>/dev/null; then
+                printf 'sent.\n'
+                sleep 0.3
+                if ps -p "$pid" >/dev/null 2>&1; then
+                    printf '  PID %s still alive after SIGKILL (maybe zombie or permission)\n' "$pid" >&2
+                    failed="$failed $pid"
+                else
+                    printf '  PID %s killed.\n' "$pid"
+                fi
+            else
+                printf 'failed.\n' >&2
+                failed="$failed $pid"
+            fi
+        else
+            printf '  PID %s terminated.\n' "$pid"
+        fi
+    done
+
+    if [[ -n "$failed" ]]; then
+        printf 'Some PIDs not killed:%s\n' "$failed" >&2
+        return 1
+    fi
+
+    # Verify port freed
+    sleep 0.5
+    local remain
+    remain="$(find_pids "$port")"
+    if [[ -z "$remain" ]]; then
+        printf 'Port %s is now free.\n' "$port"
+    else
+        printf 'Port %s still has listener(s): %s (maybe new process or docker)\n' "$port" "$remain" >&2
+        return 1
+    fi
+}
+
+main() {
+    # Parse args: allow PORT as positional anywhere, and flags intermixed
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help) usage; return 0 ;;
+            -k|--kill) DO_KILL="1" ;;
+            -f|--force) FORCE="1" ;;
+            -u|--udp) INCLUDE_UDP="1" ;;
+            -a|--all) INCLUDE_ALL="1" ;;
+            --) shift; break ;;
+            -*) printf 'ports: unknown option: %s\n' "$1" >&2; usage >&2; return 1 ;;
+            *)
+                if [[ -z "$PORT" && "$1" =~ ^[0-9]+$ ]]; then
+                    PORT="$1"
+                else
+                    printf 'ports: unexpected argument: %s\n' "$1" >&2; usage >&2; return 1
+                fi
+                ;;
+        esac
+        shift
+    done
+
+    # Support: ports 3000 --kill is already handled above, but also check FORCE without --kill?
+    if [[ -n "$FORCE" && -z "$DO_KILL" ]]; then
+        printf 'ports: --force only makes sense with --kill\n' >&2; return 1
+    fi
+
+    if [[ -n "$DO_KILL" ]]; then
+        if [[ -z "$PORT" ]]; then
+            printf 'ports: --kill requires a PORT (e.g. ports --kill 3000)\n' >&2; usage >&2; return 1
+        fi
+        kill_port "$PORT"
+        return $?
+    fi
+
+    # List mode
+    if [[ -n "$PORT" ]]; then
+        if ! is_valid_port "$PORT" && ! [[ "$PORT" =~ ^[0-9]+$ ]]; then
+            printf 'ports: invalid port: %s\n' "$PORT" >&2; return 1
+        fi
+        # Allow viewing privileged ports (just list), but kill is blocked above
+        # For listing, we accept any numeric port
+        if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+            printf 'ports: invalid port: %s\n' "$PORT" >&2; return 1
+        fi
+    fi
+
+    list_ports "$PORT"
+}
+
+main "$@"

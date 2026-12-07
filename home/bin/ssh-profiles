@@ -30,6 +30,9 @@ Summarises your SSH aliases and the git identity each directory uses.
   --current      only show the profile that owns $PWD (or highlight it)
   --raw <alias>  print the raw ssh config block for <alias>
   -h, --help     show this help
+
+Table is responsive: SSH KEY, then PROJECT DIRECTORY, then NAME are
+hidden on narrow terminals. Use --list for full data.
 EOF
 }
 
@@ -45,6 +48,255 @@ expand_home() {
         '~' | '~/'*) printf '%s\n' "${1/#\~/$HOME}" ;;
         *) printf '%s\n' "$1" ;;
     esac
+}
+
+# ── unicode table helpers (shared with ports) ─────────────────────────
+_ssh_table_repeat() {
+    local char="$1" count="$2" s
+    printf -v s '%*s' "$count" ''
+    s=${s// /$char}
+    printf '%s' "$s"
+}
+_ssh_table_border() {
+    local left="$1" mid="$2" right="$3" fill="$4"
+    shift 4
+    local -a ws=("$@")
+    local i
+    printf '%s' "$left"
+    for i in "${!ws[@]}"; do
+        _ssh_table_repeat "$fill" $(( ws[i] + 2 ))
+        if (( i < ${#ws[@]} - 1 )); then
+            printf '%s' "$mid"
+        else
+            printf '%s\n' "$right"
+        fi
+    done
+}
+_ssh_table_row() {
+    # usage: _ssh_table_row w1 w2 w3 w4 w5 c1 c2 c3 c4 c5
+    local w1="$1" w2="$2" w3="$3" w4="$4" w5="$5"
+    shift 5
+    local c1="$1" c2="$2" c3="$3" c4="$4" c5="$5"
+    printf '│ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │\n' "$w1" "$c1" "$w2" "$c2" "$w3" "$c3" "$w4" "$c4" "$w5" "$c5"
+}
+_ssh_table_render() {
+    # widths w1..w5 + array names proto alias etc
+    local w1="$1" w2="$2" w3="$3" w4="$4" w5="$5"
+    shift 5
+    local a_alias="$1" a_email="$2" a_name="$3" a_dir="$4" a_key="$5"
+    local -n _al="$a_alias" _em="$a_email" _nm="$a_name" _dr="$a_dir" _ky="$a_key"
+    _ssh_table_border "┌" "┬" "┐" "─" "$w1" "$w2" "$w3" "$w4" "$w5"
+    _ssh_table_row "$w1" "$w2" "$w3" "$w4" "$w5" "ALIAS" "EMAIL" "NAME" "PROJECT DIRECTORY" "SSH KEY"
+    _ssh_table_border "├" "┼" "┤" "─" "$w1" "$w2" "$w3" "$w4" "$w5"
+    local i
+    for i in "${!_al[@]}"; do
+        _ssh_table_row "$w1" "$w2" "$w3" "$w4" "$w5" "${_al[i]}" "${_em[i]}" "${_nm[i]}" "${_dr[i]}" "${_ky[i]}"
+    done
+    _ssh_table_border "└" "┴" "┘" "─" "$w1" "$w2" "$w3" "$w4" "$w5"
+}
+
+# ── responsive table (hide low-priority columns on narrow terminals) ──
+# Hide order: SSH KEY -> PROJECT DIRECTORY -> NAME. ALIAS + EMAIL always kept.
+# Measure the terminal panel width before rendering.
+# Order: explicit $COLUMNS, controlling terminal (/dev/tty, works even when
+# stdout is piped), stdin, tput, fallback 80. Never bypasses: piped output
+# still fits the panel it will be viewed in.
+_ssh_term_width() {
+    if [[ -n "${COLUMNS:-}" && "${COLUMNS:-}" =~ ^[0-9]+$ ]] && (( COLUMNS > 0 )); then
+        printf '%s\n' "$COLUMNS"
+        return 0
+    fi
+    local sz w
+    if sz="$(stty size 2>/dev/null < /dev/tty)" && [[ "$sz" =~ ([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+        w="${BASH_REMATCH[2]}"
+        if (( w > 0 )); then
+            printf '%s\n' "$w"
+            return 0
+        fi
+    fi
+    if sz="$(stty size 2>/dev/null)" && [[ "$sz" =~ ([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+        w="${BASH_REMATCH[2]}"
+        if (( w > 0 )); then
+            printf '%s\n' "$w"
+            return 0
+        fi
+    fi
+    if command -v tput >/dev/null 2>&1 && w="$(tput cols 2>/dev/null)" && [[ "$w" =~ ^[0-9]+$ ]] && (( w > 0 )); then
+        printf '%s\n' "$w"
+        return 0
+    fi
+    printf '80\n'
+}
+_ssh_table_width() {
+    # usage: _ssh_table_width w1 w2 ... -> total display width
+    local sum=0 n=$#
+    local w
+    for w in "$@"; do (( sum += w )); done
+    printf '%s\n' $(( sum + 3 * n + 1 ))
+}
+_ssh_truncate_cell() {
+    # usage: _ssh_truncate_cell <string> <max> -> string fit in max cols (ellipsis)
+    local s="$1" max="$2"
+    if (( max < 1 )); then
+        printf '\n'
+        return 0
+    fi
+    if (( ${#s} <= max )); then
+        printf '%s\n' "$s"
+        return 0
+    fi
+    if (( max == 1 )); then
+        printf '…\n'
+        return 0
+    fi
+    printf '%s…\n' "${s:0:max-1}"
+}
+_ssh_table_print_row() {
+    # usage: _ssh_table_print_row w1 w2 ... -- c1 c2 ...
+    local -a ws=()
+    while (( $# > 0 )) && [[ "$1" != "--" ]]; do ws+=("$1"); shift; done
+    [[ "${1:-}" == "--" ]] && shift
+    local -a cs=("$@")
+    printf '│'
+    local i
+    for i in "${!ws[@]}"; do
+        printf ' %-*s │' "${ws[i]}" "${cs[i]:-}"
+    done
+    printf '\n'
+}
+_ssh_column_name() {
+    case "$1" in
+        0) printf 'ALIAS\n' ;;
+        1) printf 'EMAIL\n' ;;
+        2) printf 'NAME\n' ;;
+        3) printf 'PROJECT DIRECTORY\n' ;;
+        4) printf 'SSH KEY\n' ;;
+    esac
+}
+# _ssh_pick_visible <term_width> w0 w1 w2 w3 w4 -> space-separated visible indices
+_ssh_pick_visible() {
+    local term="$1"
+    shift
+    local -a ws=("$@")
+    local -a vis=(0 1 2 3 4)
+    local h
+    for h in 4 3 2; do
+        local -a cur_w=()
+        local v
+        for v in "${vis[@]}"; do cur_w+=("${ws[v]}"); done
+        if (( $(_ssh_table_width "${cur_w[@]}") <= term )); then
+            break
+        fi
+        local -a next=()
+        for v in "${vis[@]}"; do [[ "$v" == "$h" ]] || next+=("$v"); done
+        vis=("${next[@]}")
+    done
+    printf '%s\n' "${vis[*]}"
+}
+# _ssh_fit_widths <term_width> <widths_var> -> shrinks widths in place + prints 1 if truncated
+_ssh_fit_widths() {
+    local term="$1" widths_var="$2"
+    local -n _fw="$widths_var"
+    local needed
+    needed="$(_ssh_table_width "${_fw[@]}")"
+    if (( needed <= term )); then
+        return 1
+    fi
+    local n="${#_fw[@]}"
+    local avail=$(( term - 3 * n - 1 ))
+    local min_each=4
+    if (( avail < n * min_each )); then
+        avail=$(( n * min_each ))
+    fi
+    local sum=0 w
+    for w in "${_fw[@]}"; do (( sum += w )); done
+    if (( sum <= 0 )); then
+        return 1
+    fi
+    local -a fitted=()
+    local i total=0
+    for i in "${!_fw[@]}"; do
+        local scaled=$(( _fw[i] * avail / sum ))
+        (( scaled < min_each )) && scaled="$min_each"
+        fitted+=("$scaled")
+        (( total += scaled ))
+    done
+    # fix rounding so total <= avail
+    i=$((${#fitted[@]} - 1))
+    while (( total > avail && i >= 0 )); do
+        if (( fitted[i] > min_each )); then
+            (( fitted[i]-- ))
+            (( total-- ))
+        fi
+        (( i-- ))
+        if (( i < 0 )); then
+            i=$((${#fitted[@]} - 1))
+            local all_min=1
+            local v
+            for v in "${fitted[@]}"; do (( v > min_each )) || continue; all_min=0; break; done
+            (( all_min )) && break
+        fi
+    done
+    _fw=("${fitted[@]}")
+    return 0
+}
+# _ssh_render_visible w_alias w_email w_name w_dir w_key vis_csv t_alias t_email t_name t_dir t_key [truncate=0/1]
+# Renders header + rows for visible columns only. Truncates cells if requested.
+_ssh_render_visible() {
+    local w_alias="$1" w_email="$2" w_name="$3" w_dir="$4" w_key="$5"
+    local vis_csv="$6"
+    local a_alias="$7" a_email="$8" a_name="$9" a_dir="${10}" a_key="${11}"
+    local do_trunc="${12:-0}"
+    local -n _al="$a_alias" _em="$a_email" _nm="$a_name" _dr="$a_dir" _ky="$a_key"
+    local -a all_w=("$w_alias" "$w_email" "$w_name" "$w_dir" "$w_key")
+    local -a all_h=("ALIAS" "EMAIL" "NAME" "PROJECT DIRECTORY" "SSH KEY")
+    local -a vis=()
+    # shellcheck disable=SC2206
+    vis=($vis_csv)
+    local -a vw=() vh=()
+    local v
+    for v in "${vis[@]}"; do vw+=("${all_w[v]}"); vh+=("${all_h[v]}"); done
+    if (( do_trunc )); then
+        _ssh_fit_widths "$(_ssh_term_width)" vw || true
+        local i
+        for i in "${!vh[@]}"; do vh[i]="$(_ssh_truncate_cell "${vh[i]}" "${vw[i]}")"; done
+    fi
+    _ssh_table_border "┌" "┬" "┐" "─" "${vw[@]}"
+    _ssh_table_print_row "${vw[@]}" -- "${vh[@]}"
+    _ssh_table_border "├" "┼" "┤" "─" "${vw[@]}"
+    local i r
+    for r in "${!_al[@]}"; do
+        local -a all_c=("${_al[r]}" "${_em[r]}" "${_nm[r]}" "${_dr[r]}" "${_ky[r]}")
+        local -a vc=()
+        for v in "${vis[@]}"; do vc+=("${all_c[v]}"); done
+        if (( do_trunc )); then
+            for i in "${!vc[@]}"; do vc[i]="$(_ssh_truncate_cell "${vc[i]}" "${vw[i]}")"; done
+        fi
+        _ssh_table_print_row "${vw[@]}" -- "${vc[@]}"
+    done
+    _ssh_table_border "└" "┴" "┘" "─" "${vw[@]}"
+}
+# _ssh_hidden_hint <visible_csv> -> "  (hidden: ... — use --list ...)" or empty
+_ssh_hidden_hint() {
+    local vis_csv="$1"
+    local -a vis=()
+    # shellcheck disable=SC2206
+    vis=($vis_csv)
+    local -a hidden=()
+    local c v found
+    for c in 4 3 2; do
+        found=0
+        for v in "${vis[@]}"; do [[ "$v" == "$c" ]] && found=1 && break; done
+        (( found )) || hidden+=("$(_ssh_column_name "$c")")
+    done
+    if (( ${#hidden[@]} == 0 )); then
+        return 1
+    fi
+    local joined="${hidden[0]}"
+    local i
+    for (( i = 1; i < ${#hidden[@]}; i++ )); do joined="$joined, ${hidden[i]}"; done
+    printf '  (hidden: %s — use --list for full data)\n' "$joined"
+    return 0
 }
 
 # Turn an acceptable SSH alias into the <label> used for ~/Projects/<label>.
@@ -187,9 +439,30 @@ main() {
             if [[ "$mode" == "list" ]]; then
                 return 0
             fi
-            printf '  %-22s  %-32s  %-16s  %-20s  %s\n' 'ALIAS' 'EMAIL' 'NAME' 'PROJECT DIRECTORY' 'SSH KEY'
-            printf '  %-22s  %-32s  %-16s  %-20s  %s\n' \
-                '----------------------' '--------------------------------' '----------------' '--------------------' '-----------------------'
+            # render empty unicode table with note underneath (responsive)
+            local w1=5 w2=5 w3=4 w4=17 w5=7
+            (( ${#PWD} > w4 )) && w4=${#PWD}
+            # use header widths for empty table
+            local _term _vis _need_trunc=0
+            local _empty_alias=() _empty_email=() _empty_name=() _empty_dir=() _empty_key=()
+            _term="$(_ssh_term_width)"
+            _vis="$(_ssh_pick_visible "$_term" "$w1" "$w2" "$w3" "$w4" "$w5")"
+            # shellcheck disable=SC2206
+            local -a _vis_arr=($_vis)
+            local -a _vw=()
+            local _v
+            for _v in "${_vis_arr[@]}"; do
+                case "$_v" in
+                    0) _vw+=("$w1") ;; 1) _vw+=("$w2") ;; 2) _vw+=("$w3") ;;
+                    3) _vw+=("$w4") ;; 4) _vw+=("$w5") ;;
+                esac
+            done
+            if (( $(_ssh_table_width "${_vw[@]}") > _term )); then
+                _need_trunc=1
+            fi
+            _ssh_render_visible "$w1" "$w2" "$w3" "$w4" "$w5" "$_vis" \
+                _empty_alias _empty_email _empty_name _empty_dir _empty_key "$_need_trunc"
+            _ssh_hidden_hint "$_vis" || true
             printf '  (no profile for this directory: %s)\n' "$PWD"
             return 0
         fi
@@ -211,16 +484,54 @@ main() {
         return 0
     fi
 
-    printf '  %-22s  %-32s  %-16s  %-20s  %s\n' 'ALIAS' 'EMAIL' 'NAME' 'PROJECT DIRECTORY' 'SSH KEY'
-    printf '  %-22s  %-32s  %-16s  %-20s  %s\n' \
-        '----------------------' '--------------------------------' '----------------' '--------------------' '-----------------------'
+    # ── build unicode table with dynamic column widths (responsive) ───
+    local -a t_alias=() t_email=() t_name=() t_dir=() t_key=()
+    local w_alias=5 w_email=5 w_name=4 w_dir=17 w_key=7
     local h e n d k
     for r in "${rows[@]}"; do
         IFS='|' read -r h e n d k <<<"$r"
-        local marker="  "
-        [[ -n "$active_host" && "$h" == "$active_host" ]] && marker="> "
-        printf '%s%-22s  %-32s  %-16s  %-20s  %s\n' "$marker" "$h" "$e" "$n" "$d" "$k"
+        # mark active host with > prefix (ASCII for correct alignment; ▶ would misalign due to utf-8 byte width vs display width)
+        if [[ -n "$active_host" && "$h" == "$active_host" ]]; then
+            h="> $h"
+        fi
+        t_alias+=("$h")
+        t_email+=("$e")
+        t_name+=("$n")
+        t_dir+=("$d")
+        t_key+=("$k")
+        (( ${#h} > w_alias )) && w_alias=${#h}
+        (( ${#e} > w_email )) && w_email=${#e}
+        (( ${#n} > w_name )) && w_name=${#n}
+        (( ${#d} > w_dir )) && w_dir=${#d}
+        (( ${#k} > w_key )) && w_key=${#k}
     done
+
+    local _term _vis _need_trunc=0
+    _term="$(_ssh_term_width)"
+    _vis="$(_ssh_pick_visible "$_term" "$w_alias" "$w_email" "$w_name" "$w_dir" "$w_key")"
+    # shellcheck disable=SC2206
+    local -a _vis_arr=($_vis)
+    local -a _all_w=("$w_alias" "$w_email" "$w_name" "$w_dir" "$w_key")
+    local -a _vw_check=()
+    local _vc
+    for _vc in "${_vis_arr[@]}"; do _vw_check+=("${_all_w[_vc]}"); done
+    if (( $(_ssh_table_width "${_vw_check[@]}") > _term )); then
+        _need_trunc=1
+    fi
+
+    if (( ${#t_alias[@]} == 0 )); then
+        _ssh_render_visible "$w_alias" "$w_email" "$w_name" "$w_dir" "$w_key" "$_vis" \
+            t_alias t_email t_name t_dir t_key "$_need_trunc"
+        _ssh_hidden_hint "$_vis" || true
+        return 0
+    fi
+
+    _ssh_render_visible "$w_alias" "$w_email" "$w_name" "$w_dir" "$w_key" "$_vis" \
+        t_alias t_email t_name t_dir t_key "$_need_trunc"
+    _ssh_hidden_hint "$_vis" || true
+    if [[ -n "$active_host" && -z "$filter_current" ]]; then
+        printf '  > active (for %s)\n' "$PWD"
+    fi
 }
 
 main "$@"

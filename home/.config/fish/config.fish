@@ -17,3 +17,18 @@ end
 #function fish_greeting
 #    # smth smth
 #end
+
+# fnm Node versions (.nvmrc / .node-version auto-switch)
+if command -q fnm
+    fnm env --use-on-cd --shell fish | source
+end
+
+# direnv per-directory env (.envrc auto-allow)
+if command -q direnv
+    direnv hook fish | source
+end
+
+# Local secrets (not in dotfiles) - see ~/.config/fish/private.fish
+if test -f ~/.config/fish/private.fish
+    source ~/.config/fish/private.fish
+end
