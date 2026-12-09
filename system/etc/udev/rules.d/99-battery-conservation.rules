@@ -1,0 +1,5 @@
+# Re-apply Motorola/Lenovo conservation mode when the battery appears
+# (covers reboot and some suspend/resume paths where the EC resets to 0).
+# VPC* glob survives device renames. Installed via dotfiles bootstrap:
+#   sudo cp system/etc/udev/rules.d/99-battery-conservation.rules /etc/udev/rules.d/
+ACTION=="add", SUBSYSTEM=="power_supply", ATTR{model_name}=="L24B3PK2", RUN+="/bin/sh -c 'for f in /sys/bus/platform/devices/VPC*/conservation_mode; do echo 1 > \"$f\"; done; echo Long_Life > /sys/class/power_supply/BAT0/charge_types'"

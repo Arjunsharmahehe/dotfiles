@@ -8,8 +8,9 @@
 #   conservation_mode = 0  +  charge_types = Standard   -> 100%
 #
 # This script uses UPower's EnableChargeThreshold over D-Bus, so it works
-# WITHOUT sudo (polkit authorizes it). Setting resets on reboot unless you
-# install the systemd service (see ~/battery-conservation.service).
+# WITHOUT sudo (polkit authorizes it). UPower alone resets on reboot, so
+# persistence comes from the systemd service + udev rule tracked in this
+# repo under system/etc/... (installed via `bootstrap --apply`).
 #
 # Usage:
 #   battery-limit                  show status (same as status)
@@ -29,8 +30,25 @@
 
 set -euo pipefail
 
+CONSERVATION_GLOB="/sys/bus/platform/devices/VPC*/conservation_mode"
 CONSERVATION="/sys/bus/platform/devices/VPC2004:00/conservation_mode"
 CHARGE_TYPES="/sys/class/power_supply/BAT0/charge_types"
+
+# Read conservation_mode via glob so a device rename (VPC2004:00 -> VPCxxx)
+# doesn't break status checks. Prints 1, 0, or "unknown".
+cons_value() {
+    local f v
+    for f in $CONSERVATION_GLOB; do
+        [[ -r "$f" ]] || continue
+        v="$(cat "$f" 2>/dev/null || true)"
+        [[ -n "$v" ]] && { printf '%s\n' "$v"; return 0; }
+    done
+    if [[ -r "$CONSERVATION" ]]; then
+        cat "$CONSERVATION" 2>/dev/null || printf 'unknown\n'
+    else
+        printf 'unknown\n'
+    fi
+}
 
 usage() {
     sed -n '2,/^$/p' "$0" | sed 's/^# \?//'
@@ -47,10 +65,18 @@ bat_path() {
 }
 
 is_enabled() {
+    # UPower is the primary source while the session is live, but it resets
+    # to false on every reboot even when the systemd service has already
+    # re-applied the EC cap via sysfs. So fall back to sysfs: if either
+    # says capped, report capped. This is what made the cap look like it
+    # "vanished" after a restart.
     local val
     val="$(busctl --system get-property org.freedesktop.UPower "$(bat_path)" \
         org.freedesktop.UPower.Device ChargeThresholdEnabled 2>/dev/null || echo "b false")"
-    [[ "$val" == *"true"* ]]
+    [[ "$val" == *"true"* ]] && return 0
+    [[ "$(cons_value)" == "1" ]] && return 0
+    [[ -r "$CHARGE_TYPES" ]] && grep -q Long_Life "$CHARGE_TYPES" 2>/dev/null && return 0
+    return 1
 }
 
 set_limit() {
@@ -74,7 +100,7 @@ set_limit() {
 
 show_status() {
     local cons="unknown" ctype="unknown" enabled="unknown" pct="?" state="?"
-    [[ -r "$CONSERVATION" ]] && cons="$(cat "$CONSERVATION" 2>/dev/null)"
+    cons="$(cons_value)"
     [[ -r "$CHARGE_TYPES" ]] && ctype="$(cat "$CHARGE_TYPES" 2>/dev/null)"
     if is_enabled; then enabled="yes"; else enabled="no"; fi
     pct="$(upower -i "$(bat_path)" 2>/dev/null | awk -F: '/percentage/ {gsub(/ /,"",$2); print $2; exit}')"
@@ -93,10 +119,9 @@ show_status() {
         printf 'Run `battery-limit home` when back at the desk.\n'
     fi
     if [[ ! -f /etc/systemd/system/battery-conservation.service ]]; then
-        printf '\nnote: resets on reboot. Install persistence with:\n'
-        printf '  sudo cp ~/battery-conservation.service /etc/systemd/system/\n'
-        printf '  sudo cp ~/99-battery-conservation.rules /etc/udev/rules.d/\n'
-        printf '  sudo systemctl daemon-reload && sudo systemctl enable --now battery-conservation.service\n'
+        printf '\nnote: UPower resets on reboot. Install persistence with:\n'
+        printf '  cd ~/dotfiles && ./home/bin/bootstrap --apply\n'
+        printf '  (installs system/etc/systemd + system/etc/udev, enables service)\n'
     fi
 }
 

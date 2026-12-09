@@ -1,0 +1,23 @@
+[Unit]
+Description=Cap battery charge via Lenovo/Motorola conservation mode (firmware cap ~60%)
+Documentation=https://wiki.archlinux.org/title/Laptop/Lenovo
+# Run early so the EC cap is applied before the desktop session starts.
+# multi-user.target alone was too late - the battery could charge past the
+# cap during early boot. sysinit.target + upower ordering fixes that.
+After=sysinit.target upower.service
+Wants=upower.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# conservation_mode (1 = cap, 0 = 100%) is the Lenovo Ideapad/Motobook mechanism.
+# charge_types Long_Life is the new generic kernel alias for the same mode.
+# We set sysfs directly (survives without D-Bus) AND nudge UPower over D-Bus
+# so `battery-limit status` and GNOME stay in sync after a reboot.
+# VPC* glob survives device renames (VPC2004:00 today, VPCxxx tomorrow).
+# `|| true` so a missing file on a kernel upgrade never fails the boot.
+ExecStart=/bin/sh -c 'for f in /sys/bus/platform/devices/VPC*/conservation_mode; do echo 1 > "$f" 2>/dev/null || true; done; echo Long_Life > /sys/class/power_supply/BAT0/charge_types 2>/dev/null || true; busctl --system call org.freedesktop.UPower /org/freedesktop/UPower/devices/battery_BAT0 org.freedesktop.UPower.Device EnableChargeThreshold b true 2>/dev/null || true'
+ExecStop=/bin/sh -c 'for f in /sys/bus/platform/devices/VPC*/conservation_mode; do echo 0 > "$f" 2>/dev/null || true; done; echo Standard > /sys/class/power_supply/BAT0/charge_types 2>/dev/null || true; busctl --system call org.freedesktop.UPower /org/freedesktop/UPower/devices/battery_BAT0 org.freedesktop.UPower.Device EnableChargeThreshold b false 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

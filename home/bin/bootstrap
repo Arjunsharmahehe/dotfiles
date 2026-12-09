@@ -12,6 +12,8 @@
 #   - links fish config (config.fish + conf.d)
 #   - links ~/.ssh/config (private keys are never touched)
 #   - ensures ~/.local/bin is on PATH in fish config if missing
+#   - installs system files from system/etc/... into /etc/... (needs sudo):
+#     systemd battery-conservation.service + udev rule, then enables them
 #
 # Options:
 #   --apply     make changes (default is --check, print-only)
@@ -159,6 +161,40 @@ EOF
     fi
 }
 
+install_system_files() {
+    # Copy system/etc/... -> /etc/... with sudo. Idempotent: skips identical files.
+    local src_root="$REPO/system/etc" src dst rel
+    [[ -d "$src_root" ]] || { log "ok no system/etc to install"; return 0; }
+    while IFS= read -r -d '' src; do
+        rel="${src#$src_root/}"
+        dst="/etc/$rel"
+        if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
+            log "ok system ok: $dst"
+            continue
+        fi
+        log "install $dst (from system/etc/$rel)"
+        if [[ "$ACTION" == "apply" ]]; then
+            sudo install -Dm644 "$src" "$dst"
+        fi
+    done < <(find "$src_root" -type f -print0)
+
+    # Activate (only in --apply; --check just prints).
+    if [[ "$ACTION" == "check" ]]; then
+        log "would run: sudo systemctl daemon-reload"
+        log "would run: sudo systemctl enable --now battery-conservation.service"
+        log "would run: sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=power_supply"
+        return 0
+    fi
+    sudo systemctl daemon-reload
+    if [[ -f "$src_root/systemd/system/battery-conservation.service" ]]; then
+        sudo systemctl enable --now battery-conservation.service
+    fi
+    if [[ -d "$src_root/udev/rules.d" ]]; then
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --subsystem-match=power_supply || true
+    fi
+}
+
 main() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -179,6 +215,7 @@ main() {
     link_bins
     link_config
     ensure_path
+    install_system_files
 
     if [[ "$ACTION" == "check" ]]; then
         printf '\nThis was a dry run. Re-run with --apply to make changes.\n'
